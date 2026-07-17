@@ -48,6 +48,7 @@ const SEED = {
     bank: i < 12 ? 25 : 0, vat: [60,0,25,30,20,35,0,0,0,0,0,0,0,0,0,0,0,0][i] || 0,
     loanTake: 0, loanRepay: 0, bondIssue: 0, bondReturn: 0, otherExp: 0, otherInc: 0,
   })),
+  draftDeal: null, // populated lazily by the Deal evaluator (see emptyDraftDeal)
 };
 
 /* ---------------- calculation engine (pure) ---------------- */
@@ -119,6 +120,137 @@ function computeCashFlow(data) {
   const avgOut = totalOut.reduce((a, b) => a + b, 0) / N_MONTHS;
   if (beyond.length) warnings.push(`${beyond.length} payment(s) fall beyond ${MONTHS[N_MONTHS - 1]} and are NOT in these totals: ${beyond.slice(0, 3).map(b => b.label).join("; ")}${beyond.length > 3 ? "…" : ""}`);
   return { rows, totalIn, totalOut, net, opening, closing, firstGap, lowest, avgOut, warnings, beyond };
+}
+
+/* ============================================================
+   Deal evaluator engine (pure) — "can we afford to win this order?"
+   Same timing model as computeCashFlow, but scoped to ONE prospective
+   deal (a sales side + one or more supplier cost lines), evaluated in
+   isolation so we can see the cash the deal itself demands, independent
+   of the running forecast.
+   ============================================================ */
+const DEAL_HORIZON = 36; // months relative to the order — longer than the app window so far-out terms still resolve
+
+const emptyDraftDeal = () => ({
+  name: "Prospective order", customer: "", monthIdx: 0,
+  value: 0, delivery: 0, term: 0, advPct: 0,
+  costs: [{ id: uid(), vendor: "", cost: 0, transport: 0, other: 0, delivery: 0, credit: 0, advPct: 0 }],
+});
+
+/* Dated cash events for a deal, as offsets (in months) from the order month. */
+function dealEvents(deal) {
+  const ev = [];
+  const v = Number(deal.value) || 0;
+  const sAdv = (Number(deal.advPct) || 0) / 100;
+  if (v) {
+    if (sAdv > 0) ev.push({ offset: 0, amt: v * sAdv, dir: "in", label: `Customer advance ${deal.advPct}%` });
+    ev.push({ offset: (Number(deal.delivery) || 0) + (Number(deal.term) || 0), amt: v * (1 - sAdv), dir: "in", label: "Customer balance" });
+  }
+  for (const c of deal.costs || []) {
+    const cost = Number(c.cost) || 0;
+    const tr = (Number(c.transport) || 0) + (Number(c.other) || 0);
+    const d = Number(c.delivery) || 0, cr = Number(c.credit) || 0;
+    const pAdv = (Number(c.advPct) || 0) / 100;
+    const who = c.vendor ? ` — ${c.vendor}` : "";
+    if (cost * pAdv > 0) ev.push({ offset: 0, amt: cost * pAdv, dir: "out", label: `Supplier advance ${c.advPct}%${who}` });
+    if (tr > 0) ev.push({ offset: d, amt: tr, dir: "out", label: `Transport + other${who}` });
+    if (cost * (1 - pAdv) > 0) ev.push({ offset: d + cr, amt: cost * (1 - pAdv), dir: "out", label: `Supplier balance (credit ${cr} mo)${who}` });
+  }
+  return ev;
+}
+
+/* Cumulative deal-only cash curve + the headline metrics. */
+function dealCurve(deal) {
+  const ev = dealEvents(deal);
+  const monthly = Array(DEAL_HORIZON).fill(0);
+  let beyond = 0;
+  for (const e of ev) {
+    const signed = e.dir === "in" ? e.amt : -e.amt;
+    if (e.offset >= DEAL_HORIZON) { beyond += signed; continue; }
+    monthly[e.offset] += signed;
+  }
+  const cum = [];
+  let running = 0, peakFunding = 0, peakMonth = 0, gapMonths = 0;
+  for (let m = 0; m < DEAL_HORIZON; m++) {
+    running += monthly[m];
+    cum[m] = running;
+    if (running < peakFunding) { peakFunding = running; peakMonth = m; }
+    if (running < -0.005) gapMonths++;
+  }
+  // break-even: first month the curve is >= 0 and never dips below again
+  let breakevenMonth = -1;
+  for (let m = 0; m < DEAL_HORIZON; m++) {
+    if (cum[m] >= -0.005 && cum.slice(m).every((x) => x >= -0.005)) { breakevenMonth = m; break; }
+  }
+  const value = Number(deal.value) || 0;
+  const totalCost = (deal.costs || []).reduce((a, c) => a + (Number(c.cost) || 0) + (Number(c.transport) || 0) + (Number(c.other) || 0), 0);
+  const grossMargin = value - totalCost;
+  const marginPct = value > 0 ? (grossMargin / value) * 100 : 0;
+  return {
+    ev, monthly, cum, beyond,
+    peakFunding: -peakFunding,      // report as a positive "funding required" figure
+    peakMonth, gapMonths, breakevenMonth,
+    grossMargin, marginPct, value, totalCost,
+    selfFinancing: peakFunding >= -0.005,
+  };
+}
+
+/* Smallest customer advance % (0..100) that makes the deal never dip negative. null if none does. */
+function minAdvanceToSelfFinance(deal) {
+  if ((Number(deal.value) || 0) <= 0) return null;
+  for (let pct = 0; pct <= 100; pct++) {
+    if (dealCurve({ ...deal, advPct: pct }).selfFinancing) return pct;
+  }
+  return null;
+}
+
+/* Smallest uniform supplier credit (0..12 mo) that makes the deal self-financing. null if none does. */
+function minCreditToSelfFinance(deal) {
+  if ((Number(deal.value) || 0) <= 0) return null;
+  for (let cr = 0; cr <= 12; cr++) {
+    const probed = { ...deal, costs: (deal.costs || []).map((c) => ({ ...c, credit: cr })) };
+    if (dealCurve(probed).selfFinancing) return cr;
+  }
+  return null;
+}
+
+/* Convert a draft deal into real SO / PO records the main engine understands. */
+function draftToSalesOrder(deal) {
+  return {
+    id: uid(), name: deal.name || "Prospective order", customer: deal.customer || "", product: "",
+    monthIdx: Number(deal.monthIdx) || 0, value: Number(deal.value) || 0,
+    delivery: Number(deal.delivery) || 0, term: Number(deal.term) || 0,
+    advPct: Number(deal.advPct) || 0, type: "standard", milestones: [],
+  };
+}
+function draftToPurchaseOrders(deal) {
+  return (deal.costs || [])
+    .filter((c) => (Number(c.cost) || 0) || (Number(c.transport) || 0) || (Number(c.other) || 0))
+    .map((c, i) => ({
+      id: uid(), name: `${deal.name || "Deal"} · PO-${i + 1}`, vendor: c.vendor || "",
+      monthIdx: Number(deal.monthIdx) || 0, cost: Number(c.cost) || 0,
+      transport: Number(c.transport) || 0, other: Number(c.other) || 0,
+      delivery: Number(c.delivery) || 0, credit: Number(c.credit) || 0, advPct: Number(c.advPct) || 0,
+    }));
+}
+
+/* Overlay the draft deal on the current forecast and classify the impact per month. */
+function dealCompanyImpact(data, deal) {
+  const draftSO = draftToSalesOrder(deal);
+  const draftPOs = draftToPurchaseOrders(deal);
+  const baseline = computeCashFlow(data);
+  const scenario = computeCashFlow({
+    ...data,
+    sales: [...data.sales, draftSO],
+    purchases: [...data.purchases, ...draftPOs],
+  });
+  let newGap = null, deepened = null;
+  for (let m = 0; m < N_MONTHS; m++) {
+    const b = baseline.closing[m], s = scenario.closing[m];
+    if (s < -0.005 && b >= -0.005 && !newGap) newGap = { month: m, short: -s };
+    if (s < -0.005 && b < -0.005 && s < b - 0.005 && !deepened) deepened = { month: m, extra: b - s };
+  }
+  return { baseline, scenario, newGap, deepened };
 }
 
 /* ---------------- formatting ---------------- */
@@ -196,7 +328,7 @@ export default function CashPilot() {
 
   const TABS = [
     ["dashboard", "Dashboard"], ["sales", "Sales orders"], ["purchases", "Purchase orders"],
-    ["expenses", "Expenses"], ["statement", "Statement"], ["analyst", "AI analyst"],
+    ["expenses", "Expenses"], ["statement", "Statement"], ["evaluator", "Deal evaluator"], ["analyst", "AI analyst"],
   ];
 
   return (
@@ -236,6 +368,7 @@ export default function CashPilot() {
         {tab === "purchases" && <PurchaseEditor data={data} update={update} />}
         {tab === "expenses" && <ExpensesEditor data={data} update={update} />}
         {tab === "statement" && <Statement cf={cf} drill={drill} setDrill={setDrill} />}
+        {tab === "evaluator" && <DealEvaluator data={data} update={update} goDashboard={() => setTab("dashboard")} />}
         {tab === "analyst" && <Analyst cf={cf} data={data} />}
 
         <footer className="mt-10 flex gap-3 items-center text-[12px] text-slate-500 flex-wrap">
@@ -646,6 +779,12 @@ function Analyst({ cf, data }) {
     }
     lines.push(`SALES ORDERS: ${data.sales.map((s) => `${s.name}(${s.customer}, ${s.product}, ${MONTHS[s.monthIdx]}, value ${s.value}, delivery ${s.delivery}, term ${s.term}, adv ${s.advPct}%, ${s.type}${s.type === "milestone" ? ` schedule ${(s.milestones || []).map((x) => `${x.pct}%@+${x.offset}mo`).join("/")}` : ""})`).join(" | ")}`);
     lines.push(`PURCHASE ORDERS: ${data.purchases.map((p) => `${p.name}(${p.vendor}, ${MONTHS[p.monthIdx]}, cost ${p.cost}, transport ${p.transport}, other ${p.other}, delivery ${p.delivery}, CREDIT ${p.credit}mo, adv ${p.advPct}%)`).join(" | ")}`);
+    const dd = data.draftDeal;
+    if (dd && (Number(dd.value) || 0) > 0) {
+      const c = dealCurve(dd);
+      const minAdv = minAdvanceToSelfFinance(dd), minCredit = minCreditToSelfFinance(dd);
+      lines.push(`PROSPECTIVE DEAL (being evaluated, NOT yet in the forecast): ${dd.name || "order"}(${dd.customer || "customer"}, order month ${MONTHS[Number(dd.monthIdx) || 0]}, value ${dd.value}, delivery ${dd.delivery}, term ${dd.term}, customer advance ${dd.advPct}%). Costs: ${(dd.costs || []).map((x) => `${x.vendor || "supplier"} cost ${x.cost}, transport ${x.transport}, other ${x.other}, delivery ${x.delivery}, credit ${x.credit}mo, supplier advance ${x.advPct}%`).join(" | ")}. VERDICT: gross margin ${Math.round(c.grossMargin)} (${c.marginPct.toFixed(1)}%), peak funding required ${Math.round(c.peakFunding)}, ${c.gapMonths} month(s) underwater, self-financing=${c.selfFinancing}. Min customer advance to self-finance: ${minAdv == null ? "none within 0-100%" : minAdv + "%"}. Min supplier credit to self-finance: ${minCredit == null ? "none within 0-12mo" : minCredit + " mo"}.`);
+    }
     if (cf.warnings.length) lines.push(`WARNINGS: ${cf.warnings.join(" / ")}`);
     return lines.join("\n");
   }, [cf, data]);
@@ -685,6 +824,7 @@ Rules: (1) Cite specific orders and months by name with their amounts from the s
     cf.firstGap >= 0 ? `Why is ${MONTHS[cf.firstGap]} negative?` : "Which month has my highest cash surplus?",
     "Which supplier payments are the largest, and when?",
     data.sales[0] ? `What if ${data.sales[0].customer || data.sales[0].name} pays a 20% advance?` : "What if my biggest client pays a 20% advance?",
+    ...(data.draftDeal && (Number(data.draftDeal.value) || 0) > 0 ? ["Is my prospective deal worth taking?"] : []),
     "Run a health check on my orders",
   ];
 
@@ -723,6 +863,190 @@ Rules: (1) Cite specific orders and months by name with their amounts from the s
       </div>
     </div>
   );
+}
+
+/* ================= Deal evaluator ================= */
+function DealEvaluator({ data, update, goDashboard }) {
+  const deal = data.draftDeal || emptyDraftDeal();
+  const setDeal = (patch) => update({ draftDeal: { ...deal, ...patch } });
+  const setCost = (id, patch) => setDeal({ costs: deal.costs.map((c) => (c.id === id ? { ...c, ...patch } : c)) });
+  const addCost = () => setDeal({ costs: [...deal.costs, { id: uid(), vendor: "", cost: 0, transport: 0, other: 0, delivery: 0, credit: 0, advPct: 0 }] });
+  const removeCost = (id) => setDeal({ costs: deal.costs.length > 1 ? deal.costs.filter((c) => c.id !== id) : deal.costs });
+
+  const curve = useMemo(() => dealCurve(deal), [deal]);
+  const minAdv = useMemo(() => minAdvanceToSelfFinance(deal), [deal]);
+  const minCredit = useMemo(() => minCreditToSelfFinance(deal), [deal]);
+  const impact = useMemo(() => dealCompanyImpact(data, deal), [data, deal]);
+
+  const hasDeal = (Number(deal.value) || 0) > 0 || (deal.costs || []).some((c) => (Number(c.cost) || 0) > 0);
+  const losing = hasDeal && curve.grossMargin <= 0;
+  const relLabel = (off) => (off < N_MONTHS - (Number(deal.monthIdx) || 0) + 6 ? monthOffLabel(Number(deal.monthIdx) || 0, off) : `+${off} mo`);
+
+  // chart: baseline vs with-deal company closing balance
+  const chartData = MONTHS.map((m, i) => ({ m, baseline: Math.round(impact.baseline.closing[i]), withDeal: Math.round(impact.scenario.closing[i]) }));
+
+  // verdict tone + copy
+  let tone = "green", title = "Self-financing as structured", detail = "The deal's own cash never goes negative — no bridge funding needed.";
+  if (!hasDeal) { tone = "slate"; title = "Enter a prospective order"; detail = "Fill in what the customer pays and what it costs you — the verdict updates live."; }
+  else if (losing) { tone = "red"; title = `Losing deal — gross margin ${fmtFull(Math.round(curve.grossMargin))} (${curve.marginPct.toFixed(1)}%)`; detail = "No payment terms fix a deal that costs more than it earns. Reprice or walk away."; }
+  else if (impact.newGap) { tone = "red"; title = `Creates a company cash gap in ${MONTHS[impact.newGap.month]} — short ${fmtFull(Math.round(impact.newGap.short))}`; detail = `The deal is fine alone, but overlaid on your forecast it pushes ${MONTHS[impact.newGap.month]} negative. ${fixLine(minAdv, minCredit)}`; }
+  else if (!curve.selfFinancing) { tone = "amber"; title = `Needs ${fmtFull(Math.round(curve.peakFunding))} of funding for ${curve.gapMonths} month${curve.gapMonths === 1 ? "" : "s"}`; detail = `${impact.deepened ? `Deepens your existing ${MONTHS[impact.deepened.month]} gap by ${fmtFull(Math.round(impact.deepened.extra))}. ` : ""}${fixLine(minAdv, minCredit)}`; }
+
+  const toneCls = {
+    green: "bg-emerald-50 border-emerald-200 text-emerald-900",
+    amber: "bg-amber-50 border-amber-200 text-amber-900",
+    red: "bg-red-50 border-red-200 text-red-900",
+    slate: "bg-slate-50 border-slate-200 text-slate-700",
+  }[tone];
+
+  const addToPlan = () => {
+    if (!hasDeal) return;
+    if (!window.confirm("Add this deal to your live forecast? It becomes a real sales order (and purchase orders) you can edit afterwards.")) return;
+    update({
+      sales: [...data.sales, draftToSalesOrder(deal)],
+      purchases: [...data.purchases, ...draftToPurchaseOrders(deal)],
+      draftDeal: null,
+    });
+    goDashboard();
+  };
+  const clearDeal = () => setDeal(emptyDraftDeal());
+
+  return (
+    <div className="flex flex-col gap-4">
+      <Header title="Deal evaluator" sub="Before you sign: enter a prospective order's sales and cost terms. It answers what cash gap the deal creates, for how long, and what advance % or supplier credit makes it self-financing — decided now, not discovered in October."
+        action={<button onClick={clearDeal} className="text-[12px] text-slate-400 hover:text-[#B0392E] underline">Clear</button>} />
+
+      {/* verdict banner */}
+      <div className={`rounded-lg border px-4 py-3 ${toneCls}`}>
+        <div className="font-bold text-[15px]">{tone === "green" ? "✓ " : tone === "slate" ? "" : "⚠ "}{title}</div>
+        <div className="text-[13px] mt-0.5">{detail}</div>
+      </div>
+
+      {/* input: two paired columns */}
+      <div className="grid lg:grid-cols-2 gap-3">
+        {/* sales side */}
+        <div className="bg-white rounded-xl border border-slate-200 p-3 flex flex-col gap-2.5">
+          <h3 className="text-[11px] uppercase tracking-widest font-bold text-[#1F7A5C]">What the customer pays</h3>
+          <div className="grid grid-cols-2 gap-2">
+            <Field label="Order name"><input className={inputCls} value={deal.name} onChange={(e) => setDeal({ name: e.target.value })} /></Field>
+            <Field label="Customer"><input className={inputCls} value={deal.customer} onChange={(e) => setDeal({ customer: e.target.value })} /></Field>
+            <Field label="Order value"><input type="number" className={inputMust + " text-right"} value={deal.value} onChange={(e) => setDeal({ value: e.target.value })} /></Field>
+            <Field label="Order month">
+              <select className={inputCls} value={deal.monthIdx} onChange={(e) => setDeal({ monthIdx: Number(e.target.value) })}>
+                {MONTHS.map((m, i) => <option key={m} value={i}>{m}</option>)}
+              </select>
+            </Field>
+            <Field label="Delivery (mo)"><input type="number" className={inputCls + " text-right"} value={deal.delivery} onChange={(e) => setDeal({ delivery: e.target.value })} /></Field>
+            <Field label="Pay term (mo)"><input type="number" className={inputCls + " text-right"} value={deal.term} onChange={(e) => setDeal({ term: e.target.value })} /></Field>
+            <Field label="Customer advance %"><input type="number" className={inputCls + " text-right"} value={deal.advPct} onChange={(e) => setDeal({ advPct: e.target.value })} /></Field>
+          </div>
+        </div>
+
+        {/* cost side */}
+        <div className="bg-white rounded-xl border border-slate-200 p-3 flex flex-col gap-2.5">
+          <div className="flex items-center gap-2">
+            <h3 className="text-[11px] uppercase tracking-widest font-bold text-[#B0392E]">What it costs you</h3>
+            <button onClick={addCost} className="ml-auto text-[12px] font-semibold text-[#16233B] underline">+ add supplier</button>
+          </div>
+          {deal.costs.map((c) => (
+            <div key={c.id} className="border border-slate-100 rounded-lg p-2 grid grid-cols-2 md:grid-cols-4 gap-2">
+              <Field label="Vendor" w="col-span-2 md:col-span-4"><input className={inputCls} value={c.vendor} onChange={(e) => setCost(c.id, { vendor: e.target.value })} /></Field>
+              <Field label="Cost"><input type="number" className={inputCls + " text-right"} value={c.cost} onChange={(e) => setCost(c.id, { cost: e.target.value })} /></Field>
+              <Field label="Transport"><input type="number" className={inputCls + " text-right"} value={c.transport} onChange={(e) => setCost(c.id, { transport: e.target.value })} /></Field>
+              <Field label="Other exp"><input type="number" className={inputCls + " text-right"} value={c.other} onChange={(e) => setCost(c.id, { other: e.target.value })} /></Field>
+              <Field label="Delivery (mo)"><input type="number" className={inputCls + " text-right"} value={c.delivery} onChange={(e) => setCost(c.id, { delivery: e.target.value })} /></Field>
+              <Field label="Credit (mo)"><input type="number" className={inputMust + " text-right"} value={c.credit} onChange={(e) => setCost(c.id, { credit: e.target.value })} /></Field>
+              <Field label="Supplier advance %"><input type="number" className={inputCls + " text-right"} value={c.advPct} onChange={(e) => setCost(c.id, { advPct: e.target.value })} /></Field>
+              {deal.costs.length > 1 && <div className="flex items-end"><button onClick={() => removeCost(c.id)} className="text-[12px] text-slate-400 hover:text-[#B0392E] underline">remove</button></div>}
+            </div>
+          ))}
+        </div>
+      </div>
+
+      {/* KPI row */}
+      <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+        <Kpi label="Gross margin" tone={curve.grossMargin < 0 ? "red" : "green"} value={fmtFull(Math.round(curve.grossMargin))} sub={`${curve.marginPct.toFixed(1)}% of value`} />
+        <Kpi label="Peak funding needed" tone={curve.peakFunding > 0.005 ? "amber" : "green"} value={curve.peakFunding > 0.005 ? fmtFull(Math.round(curve.peakFunding)) : "None"} sub={curve.peakFunding > 0.005 ? `worst at ${relLabel(curve.peakMonth)}` : "self-financing"} />
+        <Kpi label="Months underwater" tone={curve.gapMonths > 0 ? "amber" : "green"} value={`${curve.gapMonths} mo`} sub={curve.gapMonths > 0 ? "deal cash is negative" : "never negative"} />
+        <Kpi label="Cash break-even" value={curve.breakevenMonth >= 0 ? relLabel(curve.breakevenMonth) : "—"} sub={curve.breakevenMonth >= 0 ? "deal turns cash-positive" : "not within horizon"} />
+      </div>
+
+      {/* fix hint + add-to-plan */}
+      {hasDeal && (
+        <div className="flex flex-wrap items-center gap-2">
+          {!losing && !curve.selfFinancing && minAdv != null && <Chip tone="amber">A {minAdv}% customer advance makes it self-financing</Chip>}
+          {!losing && !curve.selfFinancing && minCredit != null && <Chip tone="amber">…or {minCredit} mo supplier credit</Chip>}
+          {curve.selfFinancing && !losing && <Chip tone="green">No bridge funding required</Chip>}
+          <button onClick={addToPlan} className="ml-auto bg-[#1F7A5C] text-white rounded px-4 py-1.5 text-sm font-bold">Add to plan →</button>
+        </div>
+      )}
+
+      {/* company impact chart */}
+      <section className="bg-white rounded-xl border border-slate-200 p-3">
+        <h2 className="text-[11px] uppercase tracking-widest font-bold text-slate-500 mb-1">Company closing balance — before vs. with this deal</h2>
+        <div style={{ height: 220 }}>
+          <ResponsiveContainer>
+            <AreaChart data={chartData} margin={{ top: 8, right: 8, left: 8, bottom: 0 }}>
+              <XAxis dataKey="m" tick={{ fontSize: 10, fontFamily: "IBM Plex Mono" }} interval={2} />
+              <YAxis tick={{ fontSize: 10, fontFamily: "IBM Plex Mono" }} width={58} tickFormatter={(v) => v.toLocaleString()} />
+              <Tooltip formatter={(v, n) => [fmtFull(v), n === "withDeal" ? "With deal" : "Baseline"]} labelStyle={{ fontFamily: "Archivo" }} contentStyle={{ fontFamily: "IBM Plex Mono", fontSize: 12 }} />
+              <ReferenceLine y={0} stroke="#B0392E" strokeDasharray="4 3" />
+              <Area type="monotone" dataKey="baseline" stroke="#94a3b8" strokeWidth={1.5} fill="none" />
+              <Area type="monotone" dataKey="withDeal" stroke="#16233B" strokeWidth={2} fill="#16233B" fillOpacity={0.06} />
+            </AreaChart>
+          </ResponsiveContainer>
+        </div>
+        <div className="flex gap-4 mt-1 text-[11px] text-slate-500">
+          <span><span className="inline-block w-3 h-0.5 bg-slate-400 mr-1 align-middle" />baseline</span>
+          <span><span className="inline-block w-3 h-0.5 bg-[#16233B] mr-1 align-middle" />with this deal</span>
+        </div>
+      </section>
+
+      {/* deal timeline — every figure traceable */}
+      {hasDeal && (
+        <section className="overflow-x-auto bg-white rounded-xl border border-slate-200">
+          <table className="text-[12px] font-mono border-collapse min-w-[720px] w-full">
+            <thead>
+              <tr className="bg-[#16233B] text-white">
+                <th className="text-left px-3 py-2 sticky left-0 bg-[#16233B]" style={{ fontFamily: "Archivo" }}>Month (from order)</th>
+                {curve.cum.slice(0, monthsShown(deal)).map((_, i) => <th key={i} className="px-2 py-2 text-right" style={{ fontFamily: "Archivo" }}>{relLabel(i)}</th>)}
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td className="sticky left-0 bg-white px-3 py-1 font-bold" style={{ fontFamily: "Archivo" }}>Deal net</td>
+                {curve.monthly.slice(0, monthsShown(deal)).map((v, i) => <td key={i} className={`px-2 py-1 text-right ${v < -0.005 ? "text-[#B0392E]" : ""}`}>{fmt(v)}</td>)}
+              </tr>
+              <tr className="bg-slate-50">
+                <td className="sticky left-0 bg-slate-50 px-3 py-1 font-bold" style={{ fontFamily: "Archivo" }}>Cumulative</td>
+                {curve.cum.slice(0, monthsShown(deal)).map((v, i) => <td key={i} className={`px-2 py-1 text-right font-bold ${v < -0.005 ? "text-[#B0392E]" : "text-[#14523d]"}`}>{fmt(v)}</td>)}
+              </tr>
+            </tbody>
+          </table>
+        </section>
+      )}
+    </div>
+  );
+}
+
+// helper: label a month by absolute calendar position when it's inside the app window, else a relative offset
+function monthOffLabel(monthIdx, off) {
+  const abs = monthIdx + off;
+  return abs < N_MONTHS ? MONTHS[abs] : `+${off} mo`;
+}
+// how many timeline columns to render: through the last event, capped
+function monthsShown(deal) {
+  const ev = dealEvents(deal);
+  const last = ev.reduce((a, e) => Math.max(a, e.offset), 0);
+  return Math.min(DEAL_HORIZON, Math.max(6, last + 2));
+}
+// shared fix-suggestion sentence
+function fixLine(minAdv, minCredit) {
+  const parts = [];
+  if (minAdv != null) parts.push(`a ${minAdv}% customer advance`);
+  if (minCredit != null) parts.push(`${minCredit} month${minCredit === 1 ? "" : "s"} supplier credit`);
+  if (!parts.length) return "No advance % or supplier credit within range makes it self-financing — it needs an external bridge.";
+  return `${parts.join(" or ")} would make it self-financing.`;
 }
 
 /* ================= shared bits ================= */
