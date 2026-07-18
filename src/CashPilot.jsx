@@ -1,16 +1,33 @@
 import React, { useState, useEffect, useMemo, useRef, useCallback } from "react";
 import { AreaChart, Area, XAxis, YAxis, ReferenceLine, Tooltip, ResponsiveContainer } from "recharts";
 
-/* Persistence adapter: uses localStorage in the browser (works in a normal hosted app). */
-const storage = {
-  async get(key) {
-    try { const v = localStorage.getItem(key); return v == null ? null : { key, value: v }; }
-    catch { return null; }
-  },
-  async set(key, value) {
-    try { localStorage.setItem(key, value); return { key, value }; } catch { return null; }
-  },
+/* Persistence: ONE shared cloud dataset via /api/data (Vercel Blob) so the whole
+   team sees the same numbers. localStorage acts as a cache and as the fallback
+   when the Blob store isn't configured (per-device mode, like before). */
+const LOCAL_KEY = "cashpilot-v3";
+const PASS_KEY = "cashpilot-pass";
+const local = {
+  get() { try { return JSON.parse(localStorage.getItem(LOCAL_KEY)); } catch { return null; } },
+  set(d) { try { localStorage.setItem(LOCAL_KEY, JSON.stringify(d)); } catch { /* storage full/blocked */ } },
 };
+const authHeaders = () => {
+  try { const p = localStorage.getItem(PASS_KEY); return p ? { "x-cashpilot-key": p } : {}; } catch { return {}; }
+};
+async function cloudLoad() {
+  const res = await fetch("/api/data", { headers: authHeaders() });
+  if (res.status === 401) { const e = new Error("auth"); e.auth = true; throw e; }
+  if (!res.ok) throw new Error(`cloud ${res.status}`);
+  return (await res.json()).data; // null when the store is empty
+}
+async function cloudSave(data) {
+  const res = await fetch("/api/data", {
+    method: "PUT",
+    headers: { "Content-Type": "application/json", ...authHeaders() },
+    body: JSON.stringify(data),
+  });
+  if (res.status === 401) { const e = new Error("auth"); e.auth = true; throw e; }
+  if (!res.ok) throw new Error(`cloud ${res.status}`);
+}
 
 /* ============================================================
    CashPilot — rolling cash flow cockpit
@@ -324,13 +341,33 @@ export default function CashPilot() {
   const [drill, setDrill] = useState(null); // {monthIdx, focus?}
   const saveTimer = useRef(null);
 
-  /* ---- persistence ---- */
+  /* ---- persistence: shared cloud first, per-device fallback ---- */
+  const [cloudState, setCloudState] = useState("checking"); // checking | shared | local
   useEffect(() => {
     (async () => {
-      try {
-        const r = await storage.get("cashpilot-v3"); // v3: Excel-seeded data + admin detail sheet
-        if (r && r.value) setData(JSON.parse(r.value));
-      } catch (e) { /* first run: keep seed */ }
+      let fromCloud = null, cloudOk = false;
+      for (let attempt = 0; attempt < 2; attempt++) {
+        try { fromCloud = await cloudLoad(); cloudOk = true; break; }
+        catch (e) {
+          if (e && e.auth) {
+            const p = window.prompt("This shared CashPilot needs the team passcode:");
+            if (!p) break;
+            try { localStorage.setItem(PASS_KEY, p); } catch { /* ignore */ }
+            continue; // retry with the passcode
+          }
+          break; // cloud unavailable (not configured / offline) → local mode
+        }
+      }
+      const cached = local.get();
+      if (cloudOk && fromCloud) setData(fromCloud);
+      else if (cached) setData(cached);
+      if (cloudOk && !fromCloud) {
+        // brand-new shared store: seed it with this device's data (or the imported sheet)
+        const initial = cached || SEED;
+        setData(initial);
+        try { await cloudSave(initial); } catch { cloudOk = false; }
+      }
+      setCloudState(cloudOk ? "shared" : "local");
       setLoaded(true);
     })();
   }, []);
@@ -338,10 +375,14 @@ export default function CashPilot() {
     if (!loaded) return;
     clearTimeout(saveTimer.current);
     saveTimer.current = setTimeout(async () => {
-      try { await storage.set("cashpilot-v3", JSON.stringify(data)); } catch (e) { console.error("save failed", e); }
+      local.set(data);
+      if (cloudState === "shared") {
+        try { await cloudSave(data); }
+        catch (e) { console.error("cloud save failed", e); setCloudState("local"); }
+      }
     }, 700);
     return () => clearTimeout(saveTimer.current);
-  }, [data, loaded]);
+  }, [data, loaded, cloudState]);
 
   const cf = useMemo(() => computeCashFlow(data), [data]);
 
@@ -355,6 +396,58 @@ export default function CashPilot() {
     const blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json" });
     const a = document.createElement("a");
     a.href = URL.createObjectURL(blob); a.download = "cashpilot-data.json"; a.click();
+  };
+  const exportExcel = async () => {
+    const mod = await import("xlsx");
+    const XLSX = mod.default ?? mod;
+    const num = (v) => Math.round((Number(v) || 0) * 100) / 100;
+    const wb = XLSX.utils.book_new();
+    const sheet = (name, aoa) => XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(aoa), name);
+    sheet("Sales Orders", [
+      ["Order no", "Customer", "Product", "Order month", "Order value", "Delivery (mo)", "Pay term (mo)", "Advance %", "Type"],
+      ...data.sales.map((s) => [s.name, s.customer, s.product, MONTHS[s.monthIdx], num(s.value), num(s.delivery), num(s.term), num(s.advPct), s.type]),
+    ]);
+    sheet("Purchase Orders", [
+      ["Order no", "Vendor", "Order month", "Purchase cost", "Transport", "Other exp", "Delivery (mo)", "Credit (mo)", "Advance %"],
+      ...data.purchases.map((p) => [p.name, p.vendor, MONTHS[p.monthIdx], num(p.cost), num(p.transport), num(p.other), num(p.delivery), num(p.credit), num(p.advPct)]),
+    ]);
+    const at = data.admin ? adminTotals(data.admin) : null;
+    sheet("Expenses", [
+      ["Month", "Salary", "Office", "Rent", "Bank", "VAT", "Other exp", "Other inc (−)", "Loan in", "Loan repay", "Bond in", "Bond return", "Note"],
+      ...data.expenses.map((e, i) => [MONTHS[i], num(at ? at.salary[i] : e.salary), num(at ? at.office[i] : e.office), num(e.rent), num(e.bank), num(e.vat), num(e.otherExp), num(e.otherInc), num(e.loanTake), num(e.loanRepay), num(e.bondIssue), num(e.bondReturn), e.note || ""]),
+    ]);
+    if (data.admin) {
+      sheet("Admin Salaries", [
+        ["Employee", ...MONTHS],
+        ...data.admin.employees.map((r) => [r.name, ...r.values.map(num)]),
+        ["TOTAL", ...at.salary.map(num)],
+      ]);
+      sheet("Admin Office", [
+        ["Category", ...MONTHS],
+        ...data.admin.officeCats.map((r) => [r.name, ...r.values.map(num)]),
+        ["TOTAL", ...at.office.map(num)],
+      ]);
+    }
+    sheet("Statement", [
+      ["Line item", ...MONTHS],
+      ["Advances from customers", ...cf.rows.salesAdv.amounts.map(num)],
+      ["Balance collections", ...cf.rows.salesBal.amounts.map(num)],
+      ["Milestone collections", ...cf.rows.milestoneIn.amounts.map(num)],
+      ["Loan taken", ...cf.rows.loanTake.amounts.map(num)],
+      ["Bond issue", ...cf.rows.bondIssue.amounts.map(num)],
+      ["TOTAL CASH INFLOWS", ...cf.totalIn.map(num)],
+      ["Advances to suppliers", ...cf.rows.purAdv.amounts.map(num)],
+      ["Transport & other (on delivery)", ...cf.rows.purTrans.amounts.map(num)],
+      ["Supplier balances (after credit)", ...cf.rows.purBal.amounts.map(num)],
+      ["Transaction expenses", ...cf.rows.txExp.amounts.map(num)],
+      ["Loan repayment", ...cf.rows.loanRepay.amounts.map(num)],
+      ["Bond return", ...cf.rows.bondReturn.amounts.map(num)],
+      ["TOTAL CASH OUTFLOWS", ...cf.totalOut.map(num)],
+      ["NET CASH FLOW", ...cf.net.map(num)],
+      ["Opening balance", ...cf.opening.map(num)],
+      ["Closing balance", ...cf.closing.map(num)],
+    ]);
+    XLSX.writeFile(wb, "CashPilot.xlsx");
   };
   const importJson = (file) => {
     const fr = new FileReader();
@@ -409,12 +502,17 @@ export default function CashPilot() {
         {tab === "analyst" && <Analyst cf={cf} data={data} />}
 
         <footer className="mt-10 flex gap-3 items-center text-[12px] text-slate-500 flex-wrap">
+          <button onClick={exportExcel} className="underline hover:text-slate-800 font-semibold">Download Excel (.xlsx)</button>
           <button onClick={exportJson} className="underline hover:text-slate-800">Export data (JSON)</button>
           <label className="underline hover:text-slate-800 cursor-pointer">Import data
             <input type="file" accept=".json" className="hidden" onChange={(e) => e.target.files[0] && importJson(e.target.files[0])} />
           </label>
           <button onClick={resetSample} className="underline hover:text-slate-800">Reset to imported sheet data</button>
-          <span className="ml-auto">Engine mirrors the verified Excel model · data saved automatically</span>
+          <span className="ml-auto" title={cloudState === "shared" ? "Everyone opening this app sees and edits this same data." : "Set up a Vercel Blob store to share one database with the whole team (see README)."}>
+            {cloudState === "shared" ? <span className="text-[#1F7A5C] font-semibold">● shared team data — saved automatically</span>
+              : cloudState === "local" ? <span className="text-amber-700">● this device only — cloud store not set up</span>
+              : "connecting…"}
+          </span>
         </footer>
       </main>
     </div>
