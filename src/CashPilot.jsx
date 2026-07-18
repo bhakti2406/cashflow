@@ -49,6 +49,9 @@ const MONTHS = Array.from({ length: N_MONTHS }, (_, i) => monthLabel(i));
 
 const uid = () => Math.random().toString(36).slice(2, 9);
 
+/* expense categories shared by the Admin recurring grid and the itemised ledger */
+const ADMIN_CATEGORIES = ["Fuel", "Stationary", "Electricity", "Water", "Office maint", "Visa/CR/Regi", "Food", "Rent-Infra", "Car install", "Other"];
+
 /* ---------------- seed data: imported from the verified Excel sheet
    "Rolling Cash Flow — July 2026 Onwards (after modification)" ---------------- */
 const SEED = {
@@ -84,21 +87,25 @@ const SEED = {
       ["Hemen", 675], ["Sanil", 580], ["Sandeep", 400], ["Gokul", 275],
       ["Director 2", 275], ["Director 3", 275], ["Director 4", 275], ["Others", 100],
     ].map(([name, v]) => ({ id: uid(), name, values: Array.from({ length: N_MONTHS }, (_, i) => (i < 12 ? v : 0)) })),
-    officeCats: [
-      "Fuel", "Stationary", "Electricity", "Water", "Office maint", "Visa/CR/Regi", "Food", "Rent-Infra", "Car install", "Other",
-    ].map((name) => ({ id: uid(), name, values: Array.from({ length: N_MONTHS }, (_, i) => (name === "Other" && i === 0 ? 13026.5 : 0)) })),
+    officeCats: ADMIN_CATEGORIES.map((name) => ({ id: uid(), name, values: Array.from({ length: N_MONTHS }, (_, i) => (name === "Other" && i === 0 ? 13026.5 : 0)) })),
+    entries: [], // itemised one-off / per-employee expenses: {id, monthIdx, empId, category, amount, note}
   },
 };
 
 /* ---------------- admin detail roll-up (pure) ----------------
    When data.admin exists, Salary and Office in the statement are the
    SUMS of the admin detail rows (per-employee salaries, per-category
-   office costs) — the expenses table's own salary/office cells are
-   ignored, exactly like the Excel sheet's roll-up formulas. */
+   office costs, plus itemised one-off entries) — the expenses table's
+   own salary/office cells are ignored, like the Excel roll-up formulas. */
 function adminTotals(admin) {
   const sum = (rows) => Array.from({ length: N_MONTHS }, (_, m) =>
     (rows || []).reduce((a, r) => a + (Number(r.values?.[m]) || 0), 0));
-  return { salary: sum(admin.employees), office: sum(admin.officeCats) };
+  const office = sum(admin.officeCats);
+  for (const en of admin.entries || []) {
+    const m = Number(en.monthIdx) || 0;
+    if (m >= 0 && m < N_MONTHS) office[m] += Number(en.amount) || 0;
+  }
+  return { salary: sum(admin.employees), office };
 }
 
 /* ---------------- calculation engine (pure) ---------------- */
@@ -148,12 +155,15 @@ function computeCashFlow(data) {
   }
 
   const at = data.admin ? adminTotals(data.admin) : null;
+  const empName = (id) => (data.admin?.employees || []).find((r) => r.id === id)?.name || "";
   data.expenses.forEach((e, i) => {
     const sal = at ? at.salary[i] : (Number(e.salary) || 0);
     const off = at ? at.office[i] : (Number(e.office) || 0);
     const tx = sal + off + (Number(e.rent) || 0) + (Number(e.bank) || 0)
       + (Number(e.vat) || 0) + (Number(e.otherExp) || 0) + (Number(e.otherInc) || 0);
-    add(rows.txExp, i, tx, `Monthly expenses (salary ${sal}, office ${off}, rent ${e.rent}, bank ${e.bank}, VAT ${e.vat}${e.otherExp ? `, other ${e.otherExp}` : ""}${e.otherInc ? `, income ${e.otherInc}` : ""})${e.note ? ` — ${e.note}` : ""}`, `exp-${i}`);
+    const items = at ? (data.admin.entries || []).filter((en) => (Number(en.monthIdx) || 0) === i) : [];
+    const itemised = items.length ? ` · incl. ${items.map((en) => `${en.category}${en.empId ? ` ${empName(en.empId)}` : ""} ${Math.round(Number(en.amount) || 0)}${en.note ? ` (${en.note})` : ""}`).join(", ")}` : "";
+    add(rows.txExp, i, tx, `Monthly expenses (salary ${sal}, office ${off}, rent ${e.rent}, bank ${e.bank}, VAT ${e.vat}${e.otherExp ? `, other ${e.otherExp}` : ""}${e.otherInc ? `, income ${e.otherInc}` : ""})${e.note ? ` — ${e.note}` : ""}${itemised}`, `exp-${i}`);
     add(rows.loanTake, i, Number(e.loanTake) || 0, "Loan taken", `exp-${i}`);
     add(rows.loanRepay, i, Number(e.loanRepay) || 0, "Loan repayment", `exp-${i}`);
     add(rows.bondIssue, i, Number(e.bondIssue) || 0, "Bond issue", `exp-${i}`);
@@ -425,8 +435,25 @@ export default function CashPilot() {
       sheet("Admin Office", [
         ["Category", ...MONTHS],
         ...data.admin.officeCats.map((r) => [r.name, ...r.values.map(num)]),
-        ["TOTAL", ...at.office.map(num)],
+        ["TOTAL incl. itemised", ...at.office.map(num)],
       ]);
+      const ens = data.admin.entries || [];
+      if (ens.length) {
+        const who = (id) => data.admin.employees.find((r) => r.id === id)?.name || "";
+        sheet("Itemised Expenses", [
+          ["Month", "Person", "Category", "Amount", "Note"],
+          ...ens.map((en) => [MONTHS[Number(en.monthIdx) || 0], en.empId ? who(en.empId) : "Company / general", en.category, num(en.amount), en.note || ""]),
+        ]);
+        sheet("Cost per Person", [
+          ["Person", "Salary (18 mo)", "Itemised extras", "Total cost"],
+          ...data.admin.employees.map((emp) => {
+            const sal = emp.values.reduce((a, v) => a + (Number(v) || 0), 0);
+            const extras = ens.filter((en) => en.empId === emp.id).reduce((a, en) => a + (Number(en.amount) || 0), 0);
+            return [emp.name, num(sal), num(extras), num(sal + extras)];
+          }),
+          ["Company / general", 0, num(ens.filter((en) => !en.empId).reduce((a, en) => a + (Number(en.amount) || 0), 0)), num(ens.filter((en) => !en.empId).reduce((a, en) => a + (Number(en.amount) || 0), 0))],
+        ]);
+      }
     }
     sheet("Statement", [
       ["Line item", ...MONTHS],
@@ -802,8 +829,8 @@ function AdminEditor({ data, update }) {
   const initAdmin = () => update({
     admin: {
       employees: [{ id: uid(), name: "", values: Array(N_MONTHS).fill(0) }],
-      officeCats: ["Fuel", "Stationary", "Electricity", "Water", "Office maint", "Food", "Rent-Infra", "Other"]
-        .map((name) => ({ id: uid(), name, values: Array(N_MONTHS).fill(0) })),
+      officeCats: ADMIN_CATEGORIES.map((name) => ({ id: uid(), name, values: Array(N_MONTHS).fill(0) })),
+      entries: [],
     },
   });
   if (!admin) {
@@ -816,6 +843,7 @@ function AdminEditor({ data, update }) {
   }
 
   const at = adminTotals(admin);
+  const entries = admin.entries || [];
   const patch = (key, rows) => update({ admin: { ...admin, [key]: rows } });
   const grid = (key) => ({
     rows: admin[key],
@@ -826,25 +854,151 @@ function AdminEditor({ data, update }) {
     removeRow: (id) => patch(key, admin[key].filter((r) => r.id !== id)),
   });
 
+  // recurring-grid-only totals (the statement Office line additionally includes the itemised entries)
+  const officeGridTotals = Array.from({ length: N_MONTHS }, (_, m) =>
+    admin.officeCats.reduce((a, r) => a + (Number(r.values?.[m]) || 0), 0));
+
   const headcount = admin.employees.filter((r) => r.values.some((v) => (Number(v) || 0) > 0)).length;
+  const extrasTotal = entries.reduce((a, en) => a + (Number(en.amount) || 0), 0);
   return (
     <div className="flex flex-col gap-5">
-      <Header title="Admin — salaries & office costs" sub="The detail behind the statement: one row per employee, one row per office cost category. Change any month's number and the Salary / Office totals — and the whole forecast — update instantly. '→ fill' copies the Jul-26 value across all 18 months." />
+      <Header title="Admin — salaries, staff expenses & office costs" sub="The detail behind the statement: salaries per employee, itemised one-off expenses (visa, car, fuel — tagged to a person or to the company), and recurring office costs per category. Change any number and the whole forecast updates instantly. '→ fill' copies the Jul-26 value across all 18 months." />
 
       <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
         <Kpi label="People on payroll" value={String(headcount)} sub={`of ${admin.employees.length} rows`} />
         <Kpi label="Payroll · Jul-26" value={fmtFull(Math.round(at.salary[0]))} sub="flows to Salary column" />
-        <Kpi label="Office · Jul-26" value={fmtFull(Math.round(at.office[0]))} sub="flows to Office column" />
-        <Kpi label="Admin cost · 18 mo" value={fmtFull(Math.round(at.salary.reduce((a, b) => a + b, 0) + at.office.reduce((a, b) => a + b, 0)))} sub="salaries + office total" />
+        <Kpi label="Itemised extras · 18 mo" value={fmtFull(Math.round(extrasTotal))} sub={`${entries.length} entr${entries.length === 1 ? "y" : "ies"} — in Office totals`} />
+        <Kpi label="Admin cost · 18 mo" value={fmtFull(Math.round(at.salary.reduce((a, b) => a + b, 0) + at.office.reduce((a, b) => a + b, 0)))} sub="salaries + office + extras" />
       </div>
 
-      <AdminGrid title="Salaries — one row per employee" accent="#1F7A5C" g={grid("employees")} totals={at.salary} addLabel="+ add employee" namePh="Employee name" />
-      <AdminGrid title="Office running costs — one row per category" accent="#B0392E" g={grid("officeCats")} totals={at.office} addLabel="+ add category" namePh="Category" />
+      <AdminGrid title="Salaries — one row per employee" accent="#1F7A5C" g={grid("employees")} totals={at.salary} totalLabel="Total → statement Salary" addLabel="+ add employee" namePh="Employee name" />
+
+      <AdminLedger entries={entries} employees={admin.employees}
+        add={() => patch("entries", [...entries, { id: uid(), monthIdx: 0, empId: "", category: "Fuel", amount: 0, note: "" }])}
+        set={(id, p) => patch("entries", entries.map((en) => (en.id === id ? { ...en, ...p } : en)))}
+        remove={(id) => patch("entries", entries.filter((en) => en.id !== id))} />
+
+      <EmployeeCostSummary employees={admin.employees} entries={entries} />
+
+      <AdminGrid title="Office running costs — recurring, one row per category" accent="#B0392E" g={grid("officeCats")} totals={officeGridTotals} totalLabel="Recurring total" addLabel="+ add category" namePh="Category" />
     </div>
   );
 }
 
-function AdminGrid({ title, accent, g, totals, addLabel, namePh }) {
+/* Itemised one-off / per-person expenses: month · person · category · amount · note. */
+function AdminLedger({ entries, employees, add, set, remove }) {
+  const selCls = "border border-slate-300 rounded px-1.5 py-1 bg-white text-[12px] focus:outline-none focus:ring-2 focus:ring-[#16233B]/30 w-full";
+  const sorted = [...entries].sort((a, b) => (Number(a.monthIdx) || 0) - (Number(b.monthIdx) || 0));
+  return (
+    <section className="flex flex-col gap-2">
+      <div className="flex items-center gap-2 flex-wrap">
+        <h2 className="text-[11px] uppercase tracking-widest font-bold text-[#C99A2E]">Staff & one-off expenses — itemised (visa, car, fuel…)</h2>
+        <span className="text-[11px] text-slate-500">each entry flows into that month's Office total and the per-person summary below</span>
+        <button onClick={add} className="ml-auto bg-[#16233B] text-white rounded px-3 py-1.5 text-[12px] font-semibold">+ Add expense</button>
+      </div>
+      {sorted.length === 0 ? (
+        <div className="bg-white border-2 border-dashed border-slate-300 rounded-xl p-5 text-center text-slate-500 text-[13px]">
+          No itemised expenses yet. Add one — e.g. <span className="font-semibold">Aug-26 · Hemen · Fuel · 40</span> — and it lands in that month's totals and in the person's cost summary.
+        </div>
+      ) : (
+        <div className="overflow-x-auto bg-white rounded-xl border border-slate-200">
+          <table className="text-[12px] border-collapse w-full min-w-[820px]" style={{ fontFamily: "Archivo" }}>
+            <thead>
+              <tr className="bg-[#16233B] text-white">
+                {["Month", "Person", "Category", "Amount", "Note (what was it?)", ""].map((h, i) => (
+                  <th key={i} className={`px-2 py-1.5 font-semibold ${h === "Amount" ? "text-right" : "text-left"}`}>{h}</th>
+                ))}
+              </tr>
+            </thead>
+            <tbody>
+              {sorted.map((en, ri) => (
+                <tr key={en.id} className={ri % 2 ? "bg-slate-50" : "bg-white"}>
+                  <td className="px-1 py-1 w-28">
+                    <select className={selCls} value={en.monthIdx} onChange={(e) => set(en.id, { monthIdx: Number(e.target.value) })}>
+                      {MONTHS.map((m, i) => <option key={m} value={i}>{m}</option>)}
+                    </select>
+                  </td>
+                  <td className="px-1 py-1 w-40">
+                    <select className={selCls} value={en.empId || ""} onChange={(e) => set(en.id, { empId: e.target.value })}>
+                      <option value="">— company / general —</option>
+                      {employees.map((emp) => <option key={emp.id} value={emp.id}>{emp.name || "unnamed"}</option>)}
+                    </select>
+                  </td>
+                  <td className="px-1 py-1 w-36">
+                    <select className={selCls} value={en.category} onChange={(e) => set(en.id, { category: e.target.value })}>
+                      {ADMIN_CATEGORIES.map((c) => <option key={c} value={c}>{c}</option>)}
+                    </select>
+                  </td>
+                  <td className="px-1 py-1 w-28">
+                    <input type="number" className={selCls + " text-right font-mono"} value={en.amount} onChange={(e) => set(en.id, { amount: e.target.value })} />
+                  </td>
+                  <td className="px-1 py-1">
+                    <input type="text" className={selCls} placeholder="e.g. visa renewal, car bought for him" value={en.note ?? ""} onChange={(e) => set(en.id, { note: e.target.value })} />
+                  </td>
+                  <td className="px-2 py-1 w-16 text-right">
+                    <button onClick={() => remove(en.id)} className="text-[11px] text-slate-400 hover:text-[#B0392E] underline">remove</button>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </section>
+  );
+}
+
+/* Cost of employment: salary + itemised extras per person, split by category. */
+function EmployeeCostSummary({ employees, entries }) {
+  const rows = employees.map((emp) => {
+    const sal = emp.values.reduce((a, v) => a + (Number(v) || 0), 0);
+    const mine = entries.filter((en) => en.empId === emp.id);
+    const byCat = {};
+    for (const en of mine) byCat[en.category] = (byCat[en.category] || 0) + (Number(en.amount) || 0);
+    const extras = mine.reduce((a, en) => a + (Number(en.amount) || 0), 0);
+    return { id: emp.id, name: emp.name || "unnamed", sal, byCat, extras, total: sal + extras };
+  });
+  const general = entries.filter((en) => !en.empId);
+  if (general.length) {
+    const byCat = {};
+    let extras = 0;
+    for (const en of general) { byCat[en.category] = (byCat[en.category] || 0) + (Number(en.amount) || 0); extras += Number(en.amount) || 0; }
+    rows.push({ id: "general", name: "Company / general", sal: 0, byCat, extras, total: extras });
+  }
+  const cats = ADMIN_CATEGORIES.filter((c) => rows.some((r) => r.byCat[c]));
+  return (
+    <section className="flex flex-col gap-2">
+      <h2 className="text-[11px] uppercase tracking-widest font-bold text-slate-500">What each person costs the company — 18 months (salary + itemised extras)</h2>
+      <div className="overflow-x-auto bg-white rounded-xl border border-slate-200">
+        <table className="text-[12px] font-mono border-collapse w-full min-w-[640px]">
+          <thead>
+            <tr className="bg-[#16233B] text-white" style={{ fontFamily: "Archivo" }}>
+              <th className="text-left px-3 py-1.5 font-semibold">Person</th>
+              <th className="text-right px-3 py-1.5 font-semibold">Salary</th>
+              {cats.map((c) => <th key={c} className="text-right px-3 py-1.5 font-semibold">{c}</th>)}
+              <th className="text-right px-3 py-1.5 font-semibold">Extras</th>
+              <th className="text-right px-3 py-1.5 font-semibold">Total cost</th>
+            </tr>
+          </thead>
+          <tbody>
+            {rows.map((r, ri) => (
+              <tr key={r.id} className={ri % 2 ? "bg-slate-50" : "bg-white"}>
+                <td className="px-3 py-1 font-semibold" style={{ fontFamily: "Archivo" }}>{r.name}</td>
+                <td className="px-3 py-1 text-right">{fmt(r.sal)}</td>
+                {cats.map((c) => <td key={c} className="px-3 py-1 text-right">{fmt(r.byCat[c] || 0)}</td>)}
+                <td className="px-3 py-1 text-right font-semibold">{fmt(r.extras)}</td>
+                <td className="px-3 py-1 text-right font-bold text-[#16233B]">{fmt(r.total)}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+      {cats.length === 0 && <p className="text-[12px] text-slate-500">Add itemised expenses above and per-category columns (fuel, visa, …) appear here automatically.</p>}
+    </section>
+  );
+}
+
+function AdminGrid({ title, accent, g, totals, totalLabel = "Total → statement", addLabel, namePh }) {
   const cellCls = "w-20 text-right border border-slate-300 rounded px-1.5 py-1 bg-white focus:outline-none focus:ring-2 focus:ring-[#16233B]/30 focus:border-[#16233B]";
   return (
     <section className="flex flex-col gap-2">
@@ -880,7 +1034,7 @@ function AdminGrid({ title, accent, g, totals, addLabel, namePh }) {
               </tr>
             ))}
             <tr className="bg-[#16233B]/5 border-t-2" style={{ borderColor: accent }}>
-              <td className="px-2 py-1.5 font-bold sticky left-0 bg-[#FAFAF7]" style={{ fontFamily: "Archivo" }}>Total → statement</td>
+              <td className="px-2 py-1.5 font-bold sticky left-0 bg-[#FAFAF7]" style={{ fontFamily: "Archivo" }}>{totalLabel}</td>
               {totals.map((t, mi) => <td key={mi} className="px-2 py-1.5 text-right font-bold" style={{ color: accent }}>{fmt(t)}</td>)}
               <td />
             </tr>
@@ -1024,6 +1178,11 @@ function Analyst({ cf, data }) {
     if (data.admin) {
       const at2 = adminTotals(data.admin);
       lines.push(`ADMIN DETAIL (rolls up into Salary/Office): payroll ${data.admin.employees.map((r) => `${r.name || "unnamed"}=${Math.round(Number(r.values[0]) || 0)}/mo`).join(", ")} (Jul-26 total ${Math.round(at2.salary[0])}). Office categories with activity: ${data.admin.officeCats.filter((r) => r.values.some((v) => Number(v))).map((r) => `${r.name} (${r.values.map((v, m) => (Number(v) ? `${MONTHS[m]}=${Math.round(Number(v))}` : null)).filter(Boolean).join(", ")})`).join(" | ") || "none"}.`);
+      const ens = data.admin.entries || [];
+      if (ens.length) {
+        const who = (id) => data.admin.employees.find((r) => r.id === id)?.name || "company";
+        lines.push(`ITEMISED STAFF/ONE-OFF EXPENSES (already inside the Office totals): ${ens.map((en) => `${MONTHS[Number(en.monthIdx) || 0]} ${en.empId ? who(en.empId) : "company"} ${en.category} ${Math.round(Number(en.amount) || 0)}${en.note ? ` (${en.note})` : ""}`).join("; ")}`);
+      }
     }
     const dd = data.draftDeal;
     if (dd && (Number(dd.value) || 0) > 0) {
