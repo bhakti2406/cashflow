@@ -32,21 +32,32 @@ const MONTHS = Array.from({ length: N_MONTHS }, (_, i) => monthLabel(i));
 
 const uid = () => Math.random().toString(36).slice(2, 9);
 
-/* ---------------- seed data (user's real sales orders) ---------------- */
+/* ---------------- seed data: imported from the verified Excel sheet
+   "Rolling Cash Flow — July 2026 Onwards (after modification)" ---------------- */
 const SEED = {
-  openingBalance: 0,
+  openingBalance: 11099.9,
   sales: [
-    { id: uid(), name: "SO-1", customer: "Galfar", product: "Cable Tray", monthIdx: 0, value: 34489, delivery: 3, term: 2, advPct: 0, type: "standard", milestones: [] },
-    { id: uid(), name: "SO-2", customer: "Masar Petro", product: "Supply order", monthIdx: 0, value: 1575, delivery: 3, term: 2, advPct: 0, type: "standard", milestones: [] },
-    { id: uid(), name: "SO-3", customer: "MES", product: "Matalyte", monthIdx: 0, value: 8883, delivery: 3, term: 2, advPct: 0, type: "standard", milestones: [] },
+    { id: uid(), name: "SO-1", customer: "Galfar", product: "Cable Tray", monthIdx: 0, value: 34489, delivery: 2, term: 2, advPct: 0, type: "standard", milestones: [] },
+    { id: uid(), name: "SO-2", customer: "Masar Petro", product: "Cable Tray", monthIdx: 0, value: 1575, delivery: 0, term: 1, advPct: 0, type: "standard", milestones: [] },
+    { id: uid(), name: "SO-3", customer: "MES", product: "Matalyte", monthIdx: 0, value: 8883, delivery: 0, term: 1, advPct: 0, type: "standard", milestones: [] },
   ],
   purchases: [
-    { id: uid(), name: "PO-1 (sample)", vendor: "Equipment vendor", monthIdx: 0, cost: 26900, transport: 800, other: 0, delivery: 1, credit: 2, advPct: 0 },
+    { id: uid(), name: "PO-1", vendor: "Mumbai Tushar", monthIdx: 0, cost: 26900, transport: 4000, other: 0, delivery: 2, credit: 2, advPct: 0 },
+    { id: uid(), name: "PO-2", vendor: "Ducab", monthIdx: 0, cost: 1428, transport: 0, other: 0, delivery: 1, credit: 0, advPct: 0 },
+    { id: uid(), name: "PO-3 (MES order)", vendor: "Matalyte", monthIdx: 0, cost: 4700, transport: 0, other: 0, delivery: 1, credit: 0, advPct: 0 },
   ],
+  /* Salary 2,855/mo for the first 12 months (Hemen 675, Sanil 580, Sandeep 400,
+     Gokul 275, Directors 2-4 275 each, Others 100). One-offs and income per sheet. */
   expenses: Array.from({ length: N_MONTHS }, (_, i) => ({
-    salary: i < 12 ? 1450 : 0, office: i < 12 ? (i === 0 ? 491 : 441) : 0, rent: i < 12 ? 380 : 0,
-    bank: i < 12 ? 25 : 0, vat: [60,0,25,30,20,35,0,0,0,0,0,0,0,0,0,0,0,0][i] || 0,
-    loanTake: 0, loanRepay: 0, bondIssue: 0, bondReturn: 0, otherExp: 0, otherInc: 0,
+    salary: i < 12 ? 2855 : 0,
+    office: i === 0 ? 13026.5 : 0,
+    rent: 0, bank: 0, vat: 0,
+    loanTake: 0, loanRepay: 0, bondIssue: 0, bondReturn: 0,
+    otherExp: i === 0 ? 13026.5 : i === 4 ? 36416 : 0,
+    otherInc: i === 0 ? -2743.2 : i === 1 ? -16537.5 : i === 4 ? -34401 : 0,
+    note: i === 0 ? "Jun pending office + other; income: Jun order closing"
+      : i === 1 ? "Income: Slipring Motor / Europe"
+      : i === 4 ? "Al Ghalbi transaction" : "",
   })),
   draftDeal: null, // populated lazily by the Deal evaluator (see emptyDraftDeal)
 };
@@ -100,7 +111,7 @@ function computeCashFlow(data) {
   data.expenses.forEach((e, i) => {
     const tx = (Number(e.salary) || 0) + (Number(e.office) || 0) + (Number(e.rent) || 0) + (Number(e.bank) || 0)
       + (Number(e.vat) || 0) + (Number(e.otherExp) || 0) + (Number(e.otherInc) || 0);
-    add(rows.txExp, i, tx, `Monthly expenses (salary ${e.salary}, office ${e.office}, rent ${e.rent}, bank ${e.bank}, VAT ${e.vat}${e.otherExp ? `, other ${e.otherExp}` : ""}${e.otherInc ? `, income ${e.otherInc}` : ""})`, `exp-${i}`);
+    add(rows.txExp, i, tx, `Monthly expenses (salary ${e.salary}, office ${e.office}, rent ${e.rent}, bank ${e.bank}, VAT ${e.vat}${e.otherExp ? `, other ${e.otherExp}` : ""}${e.otherInc ? `, income ${e.otherInc}` : ""})${e.note ? ` — ${e.note}` : ""}`, `exp-${i}`);
     add(rows.loanTake, i, Number(e.loanTake) || 0, "Loan taken", `exp-${i}`);
     add(rows.loanRepay, i, Number(e.loanRepay) || 0, "Loan repayment", `exp-${i}`);
     add(rows.bondIssue, i, Number(e.bondIssue) || 0, "Bond issue", `exp-${i}`);
@@ -292,7 +303,7 @@ export default function CashPilot() {
   useEffect(() => {
     (async () => {
       try {
-        const r = await storage.get("cashpilot-v1");
+        const r = await storage.get("cashpilot-v2"); // v2: seeded from the imported Excel sheet (Jul-2026 model)
         if (r && r.value) setData(JSON.parse(r.value));
       } catch (e) { /* first run: keep seed */ }
       setLoaded(true);
@@ -302,7 +313,7 @@ export default function CashPilot() {
     if (!loaded) return;
     clearTimeout(saveTimer.current);
     saveTimer.current = setTimeout(async () => {
-      try { await storage.set("cashpilot-v1", JSON.stringify(data)); } catch (e) { console.error("save failed", e); }
+      try { await storage.set("cashpilot-v2", JSON.stringify(data)); } catch (e) { console.error("save failed", e); }
     }, 700);
     return () => clearTimeout(saveTimer.current);
   }, [data, loaded]);
@@ -312,7 +323,7 @@ export default function CashPilot() {
   const update = useCallback((patch) => setData((d) => ({ ...d, ...patch })), []);
 
   const resetSample = async () => {
-    if (!window.confirm("Replace everything with the sample data? Your current entries will be lost.")) return;
+    if (!window.confirm("Replace everything with the imported Excel sheet data (July 2026 model)? Your current entries will be lost.")) return;
     setData(SEED);
   };
   const exportJson = () => {
@@ -376,7 +387,7 @@ export default function CashPilot() {
           <label className="underline hover:text-slate-800 cursor-pointer">Import data
             <input type="file" accept=".json" className="hidden" onChange={(e) => e.target.files[0] && importJson(e.target.files[0])} />
           </label>
-          <button onClick={resetSample} className="underline hover:text-slate-800">Reset to sample</button>
+          <button onClick={resetSample} className="underline hover:text-slate-800">Reset to imported sheet data</button>
           <span className="ml-auto">Engine mirrors the verified Excel model · data saved automatically</span>
         </footer>
       </main>
@@ -617,27 +628,33 @@ function PurchaseEditor({ data, update }) {
 
 /* ================= Expenses editor ================= */
 function ExpensesEditor({ data, update }) {
-  const cols = [["salary","Salary"],["office","Office"],["rent","Rent"],["bank","Bank"],["vat","VAT"],["otherExp","Other exp"],["otherInc","Other inc (−)"],["loanTake","Loan in"],["loanRepay","Loan repay"],["bondIssue","Bond in"],["bondReturn","Bond return"]];
+  const cols = [["salary","Salary"],["office","Office"],["rent","Rent"],["bank","Bank"],["vat","VAT"],["otherExp","Other exp"],["otherInc","Other inc (−)"],["loanTake","Loan in"],["loanRepay","Loan repay"],["bondIssue","Bond in"],["bondReturn","Bond return"],["note","Note","text"]];
   const set = (i, k, v) => update({ expenses: data.expenses.map((e, j) => (j === i ? { ...e, [k]: v } : e)) });
+  const cellCls = "text-right border border-slate-300 rounded px-1.5 py-1 bg-white focus:outline-none focus:ring-2 focus:ring-[#16233B]/30 focus:border-[#16233B]";
   return (
     <div className="flex flex-col gap-3">
-      <Header title="Monthly expenses & financing" sub="Expenses positive, income negative — they combine into one 'Transaction expenses' line. Loans and bonds get their own statement rows." />
+      <Header title="Monthly expenses & financing" sub="Every cell is an input — tap a number and type; it saves automatically. Expenses positive, income negative (they combine into one 'Transaction expenses' line). Loans and bonds get their own statement rows." />
       <div className="overflow-x-auto bg-white rounded-xl border border-slate-200">
-        <table className="text-[12px] font-mono border-collapse min-w-[900px]">
+        <table className="text-[12px] font-mono border-collapse min-w-[1150px]">
           <thead>
             <tr className="bg-[#16233B] text-white sticky top-0">
               <th className="text-left px-2 py-1.5 font-semibold sticky left-0 bg-[#16233B]" style={{ fontFamily: "Archivo" }}>Month</th>
-              {cols.map(([k, l]) => <th key={k} className="px-2 py-1.5 text-right font-semibold" style={{ fontFamily: "Archivo" }}>{l}</th>)}
+              {cols.map(([k, l]) => <th key={k} className={`px-2 py-1.5 font-semibold ${k === "note" ? "text-left" : "text-right"}`} style={{ fontFamily: "Archivo" }}>{l}</th>)}
             </tr>
           </thead>
           <tbody>
             {data.expenses.map((e, i) => (
               <tr key={i} className={i % 2 ? "bg-slate-50" : "bg-white"}>
                 <td className="px-2 py-1 font-semibold sticky left-0 bg-inherit" style={{ fontFamily: "Archivo" }}>{MONTHS[i]}</td>
-                {cols.map(([k]) => (
+                {cols.map(([k, , type]) => (
                   <td key={k} className="px-1 py-0.5">
-                    <input type="number" value={e[k]} onChange={(ev) => set(i, k, ev.target.value)}
-                      className="w-20 text-right border border-transparent hover:border-slate-300 focus:border-[#16233B] rounded px-1 py-0.5 bg-transparent focus:bg-white focus:outline-none" />
+                    {type === "text" ? (
+                      <input type="text" value={e[k] ?? ""} onChange={(ev) => set(i, k, ev.target.value)} placeholder="—"
+                        className={`w-52 text-left ${cellCls}`} style={{ fontFamily: "Archivo" }} />
+                    ) : (
+                      <input type="number" value={e[k]} onChange={(ev) => set(i, k, ev.target.value)}
+                        className={`w-24 ${cellCls}`} />
+                    )}
                   </td>
                 ))}
               </tr>
