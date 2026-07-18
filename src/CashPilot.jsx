@@ -60,7 +60,29 @@ const SEED = {
       : i === 4 ? "Al Ghalbi transaction" : "",
   })),
   draftDeal: null, // populated lazily by the Deal evaluator (see emptyDraftDeal)
+  /* Admin detail (mirrors the Excel ADMIN ACTIVITIES sheet). Salary/Office in the
+     statement are the SUMS of these rows — edit here, totals flow through. */
+  admin: {
+    employees: [
+      ["Hemen", 675], ["Sanil", 580], ["Sandeep", 400], ["Gokul", 275],
+      ["Director 2", 275], ["Director 3", 275], ["Director 4", 275], ["Others", 100],
+    ].map(([name, v]) => ({ id: uid(), name, values: Array.from({ length: N_MONTHS }, (_, i) => (i < 12 ? v : 0)) })),
+    officeCats: [
+      "Fuel", "Stationary", "Electricity", "Water", "Office maint", "Visa/CR/Regi", "Food", "Rent-Infra", "Car install", "Other",
+    ].map((name) => ({ id: uid(), name, values: Array.from({ length: N_MONTHS }, (_, i) => (name === "Other" && i === 0 ? 13026.5 : 0)) })),
+  },
 };
+
+/* ---------------- admin detail roll-up (pure) ----------------
+   When data.admin exists, Salary and Office in the statement are the
+   SUMS of the admin detail rows (per-employee salaries, per-category
+   office costs) — the expenses table's own salary/office cells are
+   ignored, exactly like the Excel sheet's roll-up formulas. */
+function adminTotals(admin) {
+  const sum = (rows) => Array.from({ length: N_MONTHS }, (_, m) =>
+    (rows || []).reduce((a, r) => a + (Number(r.values?.[m]) || 0), 0));
+  return { salary: sum(admin.employees), office: sum(admin.officeCats) };
+}
 
 /* ---------------- calculation engine (pure) ---------------- */
 function computeCashFlow(data) {
@@ -108,10 +130,13 @@ function computeCashFlow(data) {
     add(rows.purBal, m0 + d + cr, c * (1 - adv), `${p.name} · balance (credit ${cr} mo) — ${p.vendor || ""}`, p.id);
   }
 
+  const at = data.admin ? adminTotals(data.admin) : null;
   data.expenses.forEach((e, i) => {
-    const tx = (Number(e.salary) || 0) + (Number(e.office) || 0) + (Number(e.rent) || 0) + (Number(e.bank) || 0)
+    const sal = at ? at.salary[i] : (Number(e.salary) || 0);
+    const off = at ? at.office[i] : (Number(e.office) || 0);
+    const tx = sal + off + (Number(e.rent) || 0) + (Number(e.bank) || 0)
       + (Number(e.vat) || 0) + (Number(e.otherExp) || 0) + (Number(e.otherInc) || 0);
-    add(rows.txExp, i, tx, `Monthly expenses (salary ${e.salary}, office ${e.office}, rent ${e.rent}, bank ${e.bank}, VAT ${e.vat}${e.otherExp ? `, other ${e.otherExp}` : ""}${e.otherInc ? `, income ${e.otherInc}` : ""})${e.note ? ` — ${e.note}` : ""}`, `exp-${i}`);
+    add(rows.txExp, i, tx, `Monthly expenses (salary ${sal}, office ${off}, rent ${e.rent}, bank ${e.bank}, VAT ${e.vat}${e.otherExp ? `, other ${e.otherExp}` : ""}${e.otherInc ? `, income ${e.otherInc}` : ""})${e.note ? ` — ${e.note}` : ""}`, `exp-${i}`);
     add(rows.loanTake, i, Number(e.loanTake) || 0, "Loan taken", `exp-${i}`);
     add(rows.loanRepay, i, Number(e.loanRepay) || 0, "Loan repayment", `exp-${i}`);
     add(rows.bondIssue, i, Number(e.bondIssue) || 0, "Bond issue", `exp-${i}`);
@@ -303,7 +328,7 @@ export default function CashPilot() {
   useEffect(() => {
     (async () => {
       try {
-        const r = await storage.get("cashpilot-v2"); // v2: seeded from the imported Excel sheet (Jul-2026 model)
+        const r = await storage.get("cashpilot-v3"); // v3: Excel-seeded data + admin detail sheet
         if (r && r.value) setData(JSON.parse(r.value));
       } catch (e) { /* first run: keep seed */ }
       setLoaded(true);
@@ -313,7 +338,7 @@ export default function CashPilot() {
     if (!loaded) return;
     clearTimeout(saveTimer.current);
     saveTimer.current = setTimeout(async () => {
-      try { await storage.set("cashpilot-v2", JSON.stringify(data)); } catch (e) { console.error("save failed", e); }
+      try { await storage.set("cashpilot-v3", JSON.stringify(data)); } catch (e) { console.error("save failed", e); }
     }, 700);
     return () => clearTimeout(saveTimer.current);
   }, [data, loaded]);
@@ -339,7 +364,7 @@ export default function CashPilot() {
 
   const TABS = [
     ["dashboard", "Dashboard"], ["sales", "Sales orders"], ["purchases", "Purchase orders"],
-    ["expenses", "Expenses"], ["statement", "Statement"], ["evaluator", "Deal evaluator"], ["analyst", "AI analyst"],
+    ["expenses", "Expenses"], ["admin", "Admin"], ["statement", "Statement"], ["evaluator", "Deal evaluator"], ["analyst", "AI analyst"],
   ];
 
   return (
@@ -377,7 +402,8 @@ export default function CashPilot() {
         {tab === "dashboard" && <Dashboard cf={cf} data={data} update={update} openDrill={(m) => { setDrill({ monthIdx: m }); setTab("statement"); }} goAnalyst={() => setTab("analyst")} />}
         {tab === "sales" && <SalesEditor data={data} update={update} />}
         {tab === "purchases" && <PurchaseEditor data={data} update={update} />}
-        {tab === "expenses" && <ExpensesEditor data={data} update={update} />}
+        {tab === "expenses" && <ExpensesEditor data={data} update={update} goAdmin={() => setTab("admin")} />}
+        {tab === "admin" && <AdminEditor data={data} update={update} />}
         {tab === "statement" && <Statement cf={cf} drill={drill} setDrill={setDrill} />}
         {tab === "evaluator" && <DealEvaluator data={data} update={update} goDashboard={() => setTab("dashboard")} />}
         {tab === "analyst" && <Analyst cf={cf} data={data} />}
@@ -627,19 +653,20 @@ function PurchaseEditor({ data, update }) {
 }
 
 /* ================= Expenses editor ================= */
-function ExpensesEditor({ data, update }) {
+function ExpensesEditor({ data, update, goAdmin }) {
   const cols = [["salary","Salary"],["office","Office"],["rent","Rent"],["bank","Bank"],["vat","VAT"],["otherExp","Other exp"],["otherInc","Other inc (−)"],["loanTake","Loan in"],["loanRepay","Loan repay"],["bondIssue","Bond in"],["bondReturn","Bond return"],["note","Note","text"]];
   const set = (i, k, v) => update({ expenses: data.expenses.map((e, j) => (j === i ? { ...e, [k]: v } : e)) });
   const cellCls = "text-right border border-slate-300 rounded px-1.5 py-1 bg-white focus:outline-none focus:ring-2 focus:ring-[#16233B]/30 focus:border-[#16233B]";
+  const at = data.admin ? adminTotals(data.admin) : null;
   return (
     <div className="flex flex-col gap-3">
-      <Header title="Monthly expenses & financing" sub="Every cell is an input — tap a number and type; it saves automatically. Expenses positive, income negative (they combine into one 'Transaction expenses' line). Loans and bonds get their own statement rows." />
+      <Header title="Monthly expenses & financing" sub={`Every cell is an input — tap a number and type; it saves automatically. Expenses positive, income negative (they combine into one 'Transaction expenses' line). Loans and bonds get their own statement rows.${at ? " Salary and Office are totals rolled up from the Admin tab — tap one to edit the detail." : ""}`} />
       <div className="overflow-x-auto bg-white rounded-xl border border-slate-200">
         <table className="text-[12px] font-mono border-collapse min-w-[1150px]">
           <thead>
             <tr className="bg-[#16233B] text-white sticky top-0">
               <th className="text-left px-2 py-1.5 font-semibold sticky left-0 bg-[#16233B]" style={{ fontFamily: "Archivo" }}>Month</th>
-              {cols.map(([k, l]) => <th key={k} className={`px-2 py-1.5 font-semibold ${k === "note" ? "text-left" : "text-right"}`} style={{ fontFamily: "Archivo" }}>{l}</th>)}
+              {cols.map(([k, l]) => <th key={k} className={`px-2 py-1.5 font-semibold ${k === "note" ? "text-left" : "text-right"}`} style={{ fontFamily: "Archivo" }}>{l}{at && (k === "salary" || k === "office") ? " ⇢" : ""}</th>)}
             </tr>
           </thead>
           <tbody>
@@ -648,7 +675,12 @@ function ExpensesEditor({ data, update }) {
                 <td className="px-2 py-1 font-semibold sticky left-0 bg-inherit" style={{ fontFamily: "Archivo" }}>{MONTHS[i]}</td>
                 {cols.map(([k, , type]) => (
                   <td key={k} className="px-1 py-0.5">
-                    {type === "text" ? (
+                    {at && (k === "salary" || k === "office") ? (
+                      <button onClick={goAdmin} title="Rolled up from the Admin tab — click to edit the detail"
+                        className="w-24 text-right px-1.5 py-1 rounded bg-slate-100 text-slate-600 font-semibold border border-dashed border-slate-300 hover:border-[#16233B] hover:text-[#16233B]">
+                        {fmt(at[k][i]) === "–" ? "–" : fmtFull(Math.round(at[k][i] * 100) / 100)}
+                      </button>
+                    ) : type === "text" ? (
                       <input type="text" value={e[k] ?? ""} onChange={(ev) => set(i, k, ev.target.value)} placeholder="—"
                         className={`w-52 text-left ${cellCls}`} style={{ fontFamily: "Archivo" }} />
                     ) : (
@@ -663,6 +695,101 @@ function ExpensesEditor({ data, update }) {
         </table>
       </div>
     </div>
+  );
+}
+
+/* ================= Admin detail sheet ================= */
+function AdminEditor({ data, update }) {
+  const admin = data.admin;
+  const initAdmin = () => update({
+    admin: {
+      employees: [{ id: uid(), name: "", values: Array(N_MONTHS).fill(0) }],
+      officeCats: ["Fuel", "Stationary", "Electricity", "Water", "Office maint", "Food", "Rent-Infra", "Other"]
+        .map((name) => ({ id: uid(), name, values: Array(N_MONTHS).fill(0) })),
+    },
+  });
+  if (!admin) {
+    return (
+      <div className="flex flex-col gap-3">
+        <Header title="Admin — salaries & office costs" sub="Per-employee salaries and per-category office costs that roll up automatically into the statement's Salary and Office lines." />
+        <Empty text="This data set has no admin detail yet (it was imported from an older export). Enable it to break salary and office costs down per person / per category." action={initAdmin} actionLabel="Enable admin detail" />
+      </div>
+    );
+  }
+
+  const at = adminTotals(admin);
+  const patch = (key, rows) => update({ admin: { ...admin, [key]: rows } });
+  const grid = (key) => ({
+    rows: admin[key],
+    setName: (id, name) => patch(key, admin[key].map((r) => (r.id === id ? { ...r, name } : r))),
+    setCell: (id, m, v) => patch(key, admin[key].map((r) => (r.id === id ? { ...r, values: r.values.map((x, j) => (j === m ? v : x)) } : r))),
+    fillRow: (id) => patch(key, admin[key].map((r) => (r.id === id ? { ...r, values: Array(N_MONTHS).fill(Number(r.values[0]) || 0) } : r))),
+    addRow: (label) => patch(key, [...admin[key], { id: uid(), name: label, values: Array(N_MONTHS).fill(0) }]),
+    removeRow: (id) => patch(key, admin[key].filter((r) => r.id !== id)),
+  });
+
+  const headcount = admin.employees.filter((r) => r.values.some((v) => (Number(v) || 0) > 0)).length;
+  return (
+    <div className="flex flex-col gap-5">
+      <Header title="Admin — salaries & office costs" sub="The detail behind the statement: one row per employee, one row per office cost category. Change any month's number and the Salary / Office totals — and the whole forecast — update instantly. '→ fill' copies the Jul-26 value across all 18 months." />
+
+      <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+        <Kpi label="People on payroll" value={String(headcount)} sub={`of ${admin.employees.length} rows`} />
+        <Kpi label="Payroll · Jul-26" value={fmtFull(Math.round(at.salary[0]))} sub="flows to Salary column" />
+        <Kpi label="Office · Jul-26" value={fmtFull(Math.round(at.office[0]))} sub="flows to Office column" />
+        <Kpi label="Admin cost · 18 mo" value={fmtFull(Math.round(at.salary.reduce((a, b) => a + b, 0) + at.office.reduce((a, b) => a + b, 0)))} sub="salaries + office total" />
+      </div>
+
+      <AdminGrid title="Salaries — one row per employee" accent="#1F7A5C" g={grid("employees")} totals={at.salary} addLabel="+ add employee" namePh="Employee name" />
+      <AdminGrid title="Office running costs — one row per category" accent="#B0392E" g={grid("officeCats")} totals={at.office} addLabel="+ add category" namePh="Category" />
+    </div>
+  );
+}
+
+function AdminGrid({ title, accent, g, totals, addLabel, namePh }) {
+  const cellCls = "w-20 text-right border border-slate-300 rounded px-1.5 py-1 bg-white focus:outline-none focus:ring-2 focus:ring-[#16233B]/30 focus:border-[#16233B]";
+  return (
+    <section className="flex flex-col gap-2">
+      <div className="flex items-center gap-2">
+        <h2 className="text-[11px] uppercase tracking-widest font-bold" style={{ color: accent }}>{title}</h2>
+        <button onClick={() => g.addRow("")} className="ml-auto text-[12px] font-semibold text-[#16233B] underline">{addLabel}</button>
+      </div>
+      <div className="overflow-x-auto bg-white rounded-xl border border-slate-200">
+        <table className="text-[12px] font-mono border-collapse min-w-[1700px]">
+          <thead>
+            <tr className="bg-[#16233B] text-white">
+              <th className="text-left px-2 py-1.5 font-semibold sticky left-0 bg-[#16233B] z-10" style={{ fontFamily: "Archivo" }}>Name</th>
+              {MONTHS.map((m) => <th key={m} className="px-2 py-1.5 text-right font-semibold" style={{ fontFamily: "Archivo" }}>{m}</th>)}
+              <th className="px-2 py-1.5" />
+            </tr>
+          </thead>
+          <tbody>
+            {g.rows.map((r, ri) => (
+              <tr key={r.id} className={ri % 2 ? "bg-slate-50" : "bg-white"}>
+                <td className="px-1.5 py-0.5 sticky left-0 bg-inherit z-10" style={{ boxShadow: "2px 0 3px rgba(0,0,0,0.06)" }}>
+                  <input type="text" value={r.name} placeholder={namePh} onChange={(e) => g.setName(r.id, e.target.value)}
+                    className="w-28 border border-slate-300 rounded px-1.5 py-1 bg-white focus:outline-none focus:ring-2 focus:ring-[#16233B]/30" style={{ fontFamily: "Archivo" }} />
+                </td>
+                {MONTHS.map((m, mi) => (
+                  <td key={m} className="px-1 py-0.5">
+                    <input type="number" value={r.values[mi]} onChange={(e) => g.setCell(r.id, mi, e.target.value)} className={cellCls} />
+                  </td>
+                ))}
+                <td className="px-2 py-0.5 whitespace-nowrap">
+                  <button onClick={() => g.fillRow(r.id)} title="Copy the Jul-26 value across all 18 months" className="text-[11px] text-slate-500 hover:text-[#16233B] underline mr-2">→ fill</button>
+                  <button onClick={() => g.removeRow(r.id)} className="text-[11px] text-slate-400 hover:text-[#B0392E] underline">remove</button>
+                </td>
+              </tr>
+            ))}
+            <tr className="bg-[#16233B]/5 border-t-2" style={{ borderColor: accent }}>
+              <td className="px-2 py-1.5 font-bold sticky left-0 bg-[#FAFAF7]" style={{ fontFamily: "Archivo" }}>Total → statement</td>
+              {totals.map((t, mi) => <td key={mi} className="px-2 py-1.5 text-right font-bold" style={{ color: accent }}>{fmt(t)}</td>)}
+              <td />
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
   );
 }
 
@@ -796,6 +923,10 @@ function Analyst({ cf, data }) {
     }
     lines.push(`SALES ORDERS: ${data.sales.map((s) => `${s.name}(${s.customer}, ${s.product}, ${MONTHS[s.monthIdx]}, value ${s.value}, delivery ${s.delivery}, term ${s.term}, adv ${s.advPct}%, ${s.type}${s.type === "milestone" ? ` schedule ${(s.milestones || []).map((x) => `${x.pct}%@+${x.offset}mo`).join("/")}` : ""})`).join(" | ")}`);
     lines.push(`PURCHASE ORDERS: ${data.purchases.map((p) => `${p.name}(${p.vendor}, ${MONTHS[p.monthIdx]}, cost ${p.cost}, transport ${p.transport}, other ${p.other}, delivery ${p.delivery}, CREDIT ${p.credit}mo, adv ${p.advPct}%)`).join(" | ")}`);
+    if (data.admin) {
+      const at2 = adminTotals(data.admin);
+      lines.push(`ADMIN DETAIL (rolls up into Salary/Office): payroll ${data.admin.employees.map((r) => `${r.name || "unnamed"}=${Math.round(Number(r.values[0]) || 0)}/mo`).join(", ")} (Jul-26 total ${Math.round(at2.salary[0])}). Office categories with activity: ${data.admin.officeCats.filter((r) => r.values.some((v) => Number(v))).map((r) => `${r.name} (${r.values.map((v, m) => (Number(v) ? `${MONTHS[m]}=${Math.round(Number(v))}` : null)).filter(Boolean).join(", ")})`).join(" | ") || "none"}.`);
+    }
     const dd = data.draftDeal;
     if (dd && (Number(dd.value) || 0) > 0) {
       const c = dealCurve(dd);
